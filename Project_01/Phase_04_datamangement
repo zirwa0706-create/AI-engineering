@@ -1,0 +1,151 @@
+"""
+Loads final_all_articles_clean.csv into a PostgreSQL table.
+
+Before running:
+  1. Virtual environment activated:  .\\db_env\\Scripts\\Activate.ps1
+  2. .env file sitting in this same folder with DB_HOST/DB_PORT/DB_NAME/
+     DB_USER/DB_PASSWORD/CSV_FILE set.
+
+Run:  python load_articles_to_postgres.py
+"""
+
+import os
+import pandas as pd
+import psycopg
+from dotenv import load_dotenv
+
+# ---------------------------------------------------------------------------
+# STEP A: Load the .env file into os.environ, then read each value out.
+# This is the "sticky note on the wall, not written in the code" trick
+# explained above — nothing here is hardcoded.
+# ---------------------------------------------------------------------------
+load_dotenv()
+
+DB_CONFIG = {
+    "host": os.getenv("DB_HOST", "localhost"),
+    "port": int(os.getenv("DB_PORT", "5432")),
+    "dbname": os.getenv("DB_NAME", "news_articles"),
+    "user": os.getenv("DB_USER", "news_user"),
+    "password": os.getenv("DB_PASSWORD"),
+}
+CSV_FILE = os.getenv("CSV_FILE", "final_all_articles_clean.csv")
+
+if not DB_CONFIG["password"]:
+    raise ValueError("DB_PASSWORD is missing — check your .env file exists and has that line.")
+
+
+# ---------------------------------------------------------------------------
+# STEP B: Define the table structure.
+# This runs every time, but "IF NOT EXISTS" means it only actually creates
+# it the first time — safe to re-run.
+#
+# Notice: url has UNIQUE on it. That's what lets us "upsert" later (insert,
+# or update if it already exists) instead of getting duplicate rows if you
+# run this script twice.
+# ---------------------------------------------------------------------------
+CREATE_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS articles (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    source TEXT,
+    url TEXT NOT NULL UNIQUE,
+    title TEXT,
+    author TEXT,
+    published_date TIMESTAMPTZ,
+    article_text TEXT,
+    scrape_method TEXT,
+    status TEXT,
+    inserted_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+# ---------------------------------------------------------------------------
+# STEP C: The insert statement.
+# %s are placeholders — psycopg fills them in safely (this is what protects
+# you from "SQL injection", i.e. never build a query by mashing strings
+# together yourself).
+#
+# ON CONFLICT (url) DO UPDATE means: if this url is already in the table,
+# don't error out and don't duplicate it — just refresh its data. This is
+# what makes the script safe to re-run after you scrape more articles later.
+# ---------------------------------------------------------------------------
+UPSERT_SQL = """
+INSERT INTO articles (
+    source, url, title, author, published_date, article_text, scrape_method, status
+)
+VALUES (%s, %s, %s, %s, %s::timestamptz, %s, %s, %s)
+ON CONFLICT (url) DO UPDATE SET
+    source = EXCLUDED.source,
+    title = EXCLUDED.title,
+    author = EXCLUDED.author,
+    published_date = EXCLUDED.published_date,
+    article_text = EXCLUDED.article_text,
+    scrape_method = EXCLUDED.scrape_method,
+    status = EXCLUDED.status;
+"""
+
+
+def clean_date(value):
+    """'Unknown' (our placeholder text from cleaning) isn't a valid date for
+    a TIMESTAMPTZ column, so it needs to become an actual empty value (None
+    in Python = NULL in the database) instead."""
+    if not isinstance(value, str) or value.strip() == "" or value.strip().lower() == "unknown":
+        return None
+    return value
+
+
+def main():
+    print(f"Reading {CSV_FILE} ...")
+    df = pd.read_csv(CSV_FILE)
+    print(f"Loaded {len(df)} rows from CSV.")
+
+    df["published_date"] = df["published_date"].apply(clean_date)
+
+    # pandas can silently turn an entire mostly-empty column into NaN
+    # (a floating-point "not a number"), which psycopg then tries to send
+    # to PostgreSQL as a *number*, not an empty date — causing the
+    # "double precision" type error. Going column-by-column with pd.isna()
+    # (rather than one blanket df.where() over the whole frame) forces every
+    # missing value into a real Python None, so psycopg sends proper SQL
+    # NULL instead of a stray float.
+    for col in df.columns:
+        df[col] = df[col].apply(lambda v: None if pd.isna(v) else v)
+
+    print(f"Connecting to database '{DB_CONFIG['dbname']}' as '{DB_CONFIG['user']}' ...")
+    with psycopg.connect(**DB_CONFIG) as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(CREATE_TABLE_SQL)
+            connection.commit()
+            print("Table 'articles' is ready.")
+
+            rows = list(df[["source", "url", "title", "author", "published_date",
+                             "article_text", "scrape_method", "status"]].itertuples(index=False, name=None))
+
+            print(f"Inserting/updating {len(rows)} rows (one at a time, so any bad row is reported "
+                  f"and skipped instead of stopping the whole run)...")
+
+            ok_count = 0
+            failed_rows = []
+            for i, row in enumerate(rows, start=1):
+                try:
+                    cursor.execute(UPSERT_SQL, row)
+                    connection.commit()
+                    ok_count += 1
+                except Exception as e:
+                    connection.rollback()
+                    published_date_value = row[4]
+                    print(f"\n  ROW {i} FAILED — url: {row[1]}")
+                    print(f"    published_date value = {published_date_value!r}  "
+                          f"(Python type: {type(published_date_value).__name__})")
+                    print(f"    error: {e}\n")
+                    failed_rows.append((i, row, str(e)))
+
+                if i % 500 == 0:
+                    print(f"  ...{i}/{len(rows)} processed ({ok_count} ok, {len(failed_rows)} failed so far)")
+
+    print(f"\nDone. {ok_count}/{len(rows)} rows saved successfully.")
+    if failed_rows:
+        print(f"{len(failed_rows)} rows failed — see details printed above for each one.")
+
+
+if __name__ == "__main__":
+    main()
